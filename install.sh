@@ -28,7 +28,6 @@ import re
 import ssl
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from http.client import HTTPSConnection, HTTPException
@@ -36,6 +35,7 @@ from pathlib import Path
 
 HOST = "shum-adm.i20h.ru"
 ORIGIN = "https://" + HOST
+PROVISION = "/api/v1/devices/provision/"
 CONFIG = Path("/etc/umik")
 ACCESS = CONFIG / "git"
 KEY = ACCESS / "id_ed25519"
@@ -96,39 +96,52 @@ def create_file(path, content):
             name.unlink(missing_ok=True)
 
 
-def api(path, data, token=None):
+def registration_error(status, result):
+    error = result.get("error") if isinstance(result, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    messages = {
+        "unknown_device": "Внесите заводской номер платы в базу и повторите установку.",
+        "unknown_serial": "Внесите заводской номер платы в базу и повторите установку.",
+        "ambiguous_serial": "В базе несколько приборов с этим номером. Обратитесь к администратору.",
+        "already_provisioned": "Токен уже выдавался. Восстановите профиль этой платы или обратитесь к администратору.",
+        "not_configured": "Сервер не настроен для выдачи конфигурации. Обратитесь к администратору.",
+        "missing_field": "Сервер не получил обязательное поле. Проверьте серийный номер.",
+    }
+    if isinstance(code, str) and code in messages:
+        print(json.dumps({"error": {"code": code}}))
+        stop(messages[code])
+    stop(f"Регистрация не подтверждена, HTTP {status}. Проверьте ответ в журнале сервера.")
+
+
+def request_profile(serial):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if token is not None:
-        headers["Authorization"] = "Device " + token
     conn = HTTPSConnection(HOST, timeout=20, context=ssl.create_default_context())
     try:
-        conn.request("POST", path, body=json.dumps(data).encode(), headers=headers)
+        conn.request("POST", PROVISION,
+                     body=json.dumps({"serial_num": serial}).encode(), headers=headers)
         resp = conn.getresponse()
-        if resp.status != 200:
-            return resp.status, None
+        print(f"POST {PROVISION} → HTTP {resp.status}")
         raw = resp.read(65537)
         if len(raw) > 65536:
             stop("Слишком большой ответ сервера.")
-        result = json.loads(raw)
+        if not raw.strip():
+            stop("Сервер вернул пустой ответ.")
+        try:
+            result = json.loads(raw)
+        except (ValueError, RecursionError):
+            stop("Сервер вернул ответ без корректного JSON.")
+        if resp.status != 200:
+            registration_error(resp.status, result)
         if not isinstance(result, dict):
             stop("Неверный формат ответа сервера.")
-        return 200, result
+        return result
     finally:
         conn.close()
 
 
-def token_for(serial):
+def ensure_profile(serial):
     first = not exists(PROFILE)
-    if first:
-        status, profile = api("/api/v1/devices/provision/", {"serial_num": serial})
-        if status == 404:
-            stop("Внесите заводской номер платы в базу и повторите установку.")
-        if status == 409:
-            stop("Токен уже выдавался. Восстановите профиль этой платы или обратитесь к администратору.")
-        if status != 200:
-            stop(f"Регистрация не подтверждена, HTTP {status}.")
-    else:
-        profile = json.loads(PROFILE.read_bytes())
+    profile = request_profile(serial) if first else json.loads(PROFILE.read_bytes())
     if not isinstance(profile, dict):
         stop("Некорректный профиль мониторинга.")
     token = profile.get("token")
@@ -139,9 +152,11 @@ def token_for(serial):
         stop("Неверные поля конфигурации. Проверьте выдачу токена в панели.")
     if first:
         create_file(PROFILE, json.dumps(profile).encode())
-    if url.rstrip("/") != ORIGIN:
-        stop("Для этого прибора назначен другой сервер. Профиль сохранён, токен никуда не отправлен.")
-    return token
+        print("Ответ сервера сохранён на Raspberry Pi.")
+    else:
+        print("Конфигурация с Raspberry Pi. Повторный запрос не выполнялся.")
+    # Only expose these fields. Never dump arbitrary server data or a saved secret.
+    print(json.dumps({"server_url": url, "device_id": profile["device_id"], "token": "***"}, indent=2))
 
 
 def git_env():
@@ -164,37 +179,13 @@ def accessible():
     return None
 
 
-def approve(serial, public):
-    token = token_for(serial)
-    status, result = api("/api/v1/devices/install/", {"serial_num": serial, "public_key": public}, token)
-    if status in (404, 405):
-        print("Автовыдача ключа недоступна. Попросите владельца проекта один раз добавить открытый ключ.")
-        print("https://github.com/dkatasov83/Umik/settings/keys → Add deploy key")
-        print("Title: umik-" + serial + "   |   Allow write access оставить выключенным")
-        print(public)
-        print("Ожидаю подтверждение до 10 минут. После добавления продолжу автоматически.")
-        deadline = time.monotonic() + 600
-    else:
-        if status != 200 or result.get("ok") is not True or result.get("read_only") is not True:
-            stop(f"Доступ к проекту не подтверждён, HTTP {status}. Обратитесь к администратору.")
-        invitation = result.get("portal_profile")
-        if invitation is not None:
-            if not isinstance(invitation, dict):
-                stop("Неверный формат приглашения.")
-            provision = invitation.get("provision", {"server_url": ORIGIN, "serial_num": serial})
-            if (invitation.get("version") != 2
-                    or invitation.get("device_id") != "UMIK-" + serial
-                    or not isinstance(provision, dict)
-                    or provision.get("server_url", "").rstrip("/") != ORIGIN
-                    or provision.get("serial_num") not in ("", serial)):
-                stop("Приглашение портала не соответствует плате.")
-            invitation["provision"] = {"server_url": ORIGIN, "serial_num": serial}
-            if exists(INVITATION):
-                if json.loads(INVITATION.read_bytes()) != invitation:
-                    stop("Уже сохранено другое приглашение.")
-            else:
-                create_file(INVITATION, json.dumps(invitation).encode())
-        deadline = time.monotonic() + 60
+def wait_for_github(serial, public):
+    print("Попросите владельца проекта один раз добавить открытый ключ этой платы в GitHub.")
+    print("https://github.com/dkatasov83/Umik/settings/keys → Add deploy key")
+    print("Title: umik-" + serial + "   |   Allow write access оставить выключенным")
+    print(public)
+    print("Ожидаю подтверждение до 10 минут. После добавления продолжу автоматически.")
+    deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         head = accessible()
         if head:
@@ -243,13 +234,18 @@ def main():
     if exists(PENDING):
         if PENDING.read_bytes() != serial.encode():
             stop("Незавершённая регистрация принадлежит другой плате.")
-        public = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(KEY)], text=True)
-        public = " ".join(public.split()[:2])
-        if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", public):
-            stop("Для доступа к проекту требуется открытый ключ Ed25519.")
-        head = approve(serial, public)
+        ensure_profile(serial)
+        head = None if new_key else accessible()
+        if not head:
+            public = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(KEY)], text=True)
+            public = " ".join(public.split()[:2])
+            if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", public):
+                stop("Для доступа к проекту требуется открытый ключ Ed25519.")
+            head = wait_for_github(serial, public)
         PENDING.unlink()
     else:
+        if exists(PROFILE):
+            ensure_profile(serial)
         head = accessible()
         if not head:
             stop("Не удалось использовать уже установленный ключ. Проверьте сеть и доступ к проекту.")
