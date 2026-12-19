@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# UMIK bootstrap. This public file contains no device credentials.
+# UMIK bootstrap. Keep personalized copies private until activation expires.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [[ "$#" != 0 ]]; then
@@ -25,6 +25,7 @@ python3 -I -B -u - <<'UMIK_BOOTSTRAP'
 import json
 import os
 import re
+import secrets
 import ssl
 import stat
 import subprocess
@@ -36,6 +37,8 @@ from pathlib import Path
 HOST = "shum-adm.i20h.ru"
 ORIGIN = "https://" + HOST
 PROVISION = "/api/v1/devices/provision/"
+# Replaced only in a private, time-limited download from the device dashboard.
+ACTIVATION = None
 CONFIG = Path("/etc/umik")
 ACCESS = CONFIG / "git"
 KEY = ACCESS / "id_ed25519"
@@ -43,6 +46,7 @@ PINS = ACCESS / "known_hosts"
 PROFILE = CONFIG / "customer-backend.json"
 INVITATION = ACCESS / "pending-portal.json"
 PENDING = ACCESS / "install-request"
+REQUEST_ID = ACCESS / "provision-id"
 # GitHub's public Ed25519 host key from https://api.github.com/meta
 GITHUB_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 REMOTES = ("git@github.com:dkatasov83/Umik.git", "ssh://git@ssh.github.com:443/dkatasov83/Umik.git")
@@ -106,6 +110,10 @@ def registration_error(status, result):
         "already_provisioned": "Токен уже выдавался. Восстановите профиль этой платы или обратитесь к администратору.",
         "not_configured": "Сервер не настроен для выдачи конфигурации. Обратитесь к администратору.",
         "missing_field": "Сервер не получил обязательное поле. Проверьте серийный номер.",
+        "activation_denied": "Разрешение недействительно или истекло. Проверьте карточку прибора.",
+        "binding_conflict": "Устройство уже связано с другой установкой. Обратитесь к администратору.",
+        "provision_unavailable": "Выдача доступа временно недоступна. Запустите тот же файл ещё раз.",
+        "invalid_request": "Сервер отклонил формат запроса. Проверьте версию загрузчика.",
     }
     if isinstance(code, str) and code in messages:
         print(json.dumps({"error": {"code": code}}))
@@ -113,12 +121,30 @@ def registration_error(status, result):
     stop(f"Регистрация не подтверждена, HTTP {status}. Проверьте ответ в журнале сервера.")
 
 
+def public_key():
+    public = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(KEY)], text=True)
+    public = " ".join(public.split()[:2])
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", public):
+        stop("Для доступа к проекту требуется открытый ключ Ed25519.")
+    return public
+
+
 def request_profile(serial):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    data = {"serial_num": serial}
+    if ACTIVATION is not None:
+        if not exists(REQUEST_ID):
+            create_file(REQUEST_ID, secrets.token_urlsafe(32).encode("ascii"))
+        request_id = REQUEST_ID.read_text(encoding="ascii")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", request_id):
+            stop("Повреждён идентификатор регистрации. Обратитесь к администратору.")
+        headers["Idempotency-Key"] = request_id
+        data.update(public_key=public_key(), activation_token=ACTIVATION["activation_token"])
+    elif exists(REQUEST_ID):
+        stop("Начата персональная установка. Запустите тот же файл из карточки прибора.")
     conn = HTTPSConnection(HOST, timeout=20, context=ssl.create_default_context())
     try:
-        conn.request("POST", PROVISION,
-                     body=json.dumps({"serial_num": serial}).encode(), headers=headers)
+        conn.request("POST", PROVISION, body=json.dumps(data).encode(), headers=headers)
         resp = conn.getresponse()
         print(f"POST {PROVISION} → HTTP {resp.status}")
         raw = resp.read(65537)
@@ -134,6 +160,13 @@ def request_profile(serial):
             registration_error(resp.status, result)
         if not isinstance(result, dict):
             stop("Неверный формат ответа сервера.")
+        if ACTIVATION is not None:
+            access = result.pop("git_access", None)
+            if not isinstance(access, dict) or access.get("read_only") is not True:
+                stop("Сервер не подтвердил доступ к проекту только для чтения. Проверьте настройку бэка.")
+            print("Сервер подтвердил доступ к проекту только для чтения.")
+            # Keep only the monitoring credentials, never a copy of the activation.
+            return {name: result.get(name) for name in ("server_url", "device_id", "token")}
         return result
     finally:
         conn.close()
@@ -141,7 +174,17 @@ def request_profile(serial):
 
 def ensure_profile(serial):
     first = not exists(PROFILE)
-    profile = request_profile(serial) if first else json.loads(PROFILE.read_bytes())
+    if not first:
+        profile = json.loads(PROFILE.read_bytes())
+    else:
+        try:
+            profile = request_profile(serial)
+        except (HTTPException, TimeoutError, ConnectionError):
+            if ACTIVATION is None:
+                raise
+            print("Связь прервалась. Повторяю запрос с тем же идентификатором…")
+            time.sleep(2)
+            profile = request_profile(serial)
     if not isinstance(profile, dict):
         stop("Некорректный профиль мониторинга.")
     token = profile.get("token")
@@ -150,6 +193,8 @@ def ensure_profile(serial):
             or type(profile.get("device_id")) not in (int, str) or not str(profile["device_id"]).strip()
             or not isinstance(url, str) or not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?/?", url)):
         stop("Неверные поля конфигурации. Проверьте выдачу токена в панели.")
+    if ACTIVATION is not None and str(profile["device_id"]) != ACTIVATION["device_id"]:
+        stop("Профиль не соответствует карточке прибора. Проверьте плату и SD-карту.")
     if first:
         create_file(PROFILE, json.dumps(profile).encode())
         print("Ответ сервера сохранён на Raspberry Pi.")
@@ -157,6 +202,8 @@ def ensure_profile(serial):
         print("Конфигурация с Raspberry Pi. Повторный запрос не выполнялся.")
     # Only expose these fields. Never dump arbitrary server data or a saved secret.
     print(json.dumps({"server_url": url, "device_id": profile["device_id"], "token": "***"}, indent=2))
+    if exists(REQUEST_ID):
+        REQUEST_ID.unlink()
 
 
 def git_env():
@@ -194,6 +241,16 @@ def wait_for_github(serial, public):
     stop("Нет доступа к GitHub. Проверьте ключ и сеть, затем повторите sudo bash install.sh.")
 
 
+def automatic_access():
+    print("Проверяю подключение к проекту…")
+    for delay in (0, 2, 5):
+        time.sleep(delay)
+        head = accessible()
+        if head:
+            return head
+    stop("Не удалось скачать проект. Проверьте сеть и привязку ключа в GitHub. Профиль сохранён.")
+
+
 def download(work, remote, expected):
     # Materialize only device-side files.
     git = ["git", "-C", str(work)]
@@ -218,6 +275,13 @@ def download(work, remote, expected):
 def main():
     serial = read_serial()
     print("1/3  Raspberry Pi", serial)
+    if ACTIVATION is not None:
+        if (not isinstance(ACTIVATION, dict) or ACTIVATION.get("serial_num") != serial
+                or not isinstance(ACTIVATION.get("device_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", ACTIVATION["device_id"])
+                or not isinstance(ACTIVATION.get("activation_token"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", ACTIVATION["activation_token"])):
+            stop("Проверьте персональный файл и заводской номер Raspberry Pi.")
     for path, mode in ((CONFIG, 0o755), (ACCESS, 0o700)):
         path.mkdir(mode=mode, exist_ok=True)
         check_path(path, True)
@@ -231,24 +295,23 @@ def main():
             create_file(PENDING, serial.encode())
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "UMIK", "-f", str(KEY)],
                        check=True, stdin=subprocess.DEVNULL)
-    if exists(PENDING):
-        if PENDING.read_bytes() != serial.encode():
-            stop("Незавершённая регистрация принадлежит другой плате.")
+    pending = exists(PENDING)
+    if pending and PENDING.read_bytes() != serial.encode():
+        stop("Незавершённая регистрация принадлежит другой плате.")
+    if pending or ACTIVATION is not None or exists(PROFILE):
         ensure_profile(serial)
+    if ACTIVATION is not None:
+        head = automatic_access()
+    elif pending:
         head = None if new_key else accessible()
         if not head:
-            public = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(KEY)], text=True)
-            public = " ".join(public.split()[:2])
-            if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", public):
-                stop("Для доступа к проекту требуется открытый ключ Ed25519.")
-            head = wait_for_github(serial, public)
-        PENDING.unlink()
+            head = wait_for_github(serial, public_key())
     else:
-        if exists(PROFILE):
-            ensure_profile(serial)
         head = accessible()
         if not head:
             stop("Не удалось использовать уже установленный ключ. Проверьте сеть и доступ к проекту.")
+    if pending:
+        PENDING.unlink()
     remote, commit = head
     print("2/3  Загружаю версию", commit[:12])
     with tempfile.TemporaryDirectory(prefix="umik-install-") as temp:
