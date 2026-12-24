@@ -43,9 +43,11 @@ def entries(parent, pattern):
 
 def inventory():
     loaded, installed = set(), set()
-    for action, target in (("list-units", loaded), ("list-unit-files", installed)):
-        table = run("systemctl", action, "--all", "--plain", "--no-pager", "--no-legend", "umik-*").stdout
-        target.update(line.split()[0] for line in table.splitlines() if line.strip())
+    # Some systemd versions return 1 for a glob with no matches. Filter locally
+    # so an empty installation is valid and a real systemctl failure still aborts.
+    for action, target, flags in (("list-units", loaded, ("--all", "--plain")), ("list-unit-files", installed, ())):
+        table = run("systemctl", action, *flags, "--no-pager", "--no-legend").stdout
+        target.update(line.split()[0] for line in table.splitlines() if line.lstrip().startswith("umik-"))
     return loaded, installed
 
 

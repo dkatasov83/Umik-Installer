@@ -82,9 +82,11 @@ def entries(parent, pattern):
 
 def inventory():
     loaded, installed = set(), set()
-    for action, target in (("list-units", loaded), ("list-unit-files", installed)):
-        table = run("systemctl", action, "--all", "--plain", "--no-pager", "--no-legend", "umik-*").stdout
-        target.update(line.split()[0] for line in table.splitlines() if line.strip())
+    # Some systemd versions return 1 for a glob with no matches. Filter locally
+    # so an empty installation is valid and a real systemctl failure still aborts.
+    for action, target, flags in (("list-units", loaded, ("--all", "--plain")), ("list-unit-files", installed, ())):
+        table = run("systemctl", action, *flags, "--no-pager", "--no-legend").stdout
+        target.update(line.split()[0] for line in table.splitlines() if line.lstrip().startswith("umik-"))
     return loaded, installed
 
 
@@ -264,12 +266,15 @@ python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' || 
 }
 exec 9>/run/lock/umik-update.lock
 flock -n 9 || { echo "Дождитесь завершения установки или обновления." >&2; exit 1; }
-if ! command -v git >/dev/null || ! command -v ssh-keygen >/dev/null || ! command -v ssh >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+if ! command -v git >/dev/null || ! command -v ssh-keygen >/dev/null || ! command -v ssh >/dev/null || \
+   [[ ! -s /etc/ssl/certs/ca-certificates.crt ]] || ! python3 -IB -c 'import cryptography' 2>/dev/null; then
     apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y git openssh-client ca-certificates
+    DEBIAN_FRONTEND=noninteractive apt-get install -y git openssh-client ca-certificates python3-cryptography
 fi
 umask 077
 python3 -I -B -u - <<'UMIK_BOOTSTRAP'
+import base64
+import getpass
 import json
 import os
 import re
@@ -279,6 +284,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import warnings
 from http.client import HTTPSConnection, HTTPException
 from pathlib import Path
 
@@ -454,19 +460,20 @@ def ensure_profile(serial):
         REQUEST_ID.unlink()
 
 
-def git_env():
+def git_env(identity=KEY):
     # Do not allow system SSH agents to offer other keys.
-    return dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND=(
-        f"ssh -F /dev/null -i {KEY} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes "
+    return dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_SSH_COMMAND=(
+        f"ssh -F /dev/null -i {identity} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes "
         f"-o StrictHostKeyChecking=yes -o UserKnownHostsFile={PINS} -o GlobalKnownHostsFile=/dev/null "
         "-o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3"))
 
 
-def accessible():
+def accessible(identity=KEY):
     for remote in REMOTES:
         try:
             check = subprocess.run(["git", "ls-remote", "--exit-code", remote, "refs/heads/" + BRANCH],
-                                   capture_output=True, env=git_env(), timeout=18)
+                                   capture_output=True, env=git_env(identity), timeout=18)
         except subprocess.TimeoutExpired:
             continue
         if not check.returncode and re.fullmatch(rb"[0-9a-f]{40}\s+refs/heads/main\s*", check.stdout):
@@ -474,19 +481,59 @@ def accessible():
     return None
 
 
-def wait_for_github(serial, public):
-    print("Попросите владельца проекта один раз добавить открытый ключ этой платы в GitHub.")
-    print("https://github.com/dkatasov83/Umik/settings/keys → Add deploy key")
-    print("Title: umik-" + serial + "   |   Allow write access оставить выключенным")
-    print(public)
-    print("Ожидаю подтверждение до 10 минут. После добавления продолжу автоматически.")
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
+def read_install_key():
+    # The random code grants read access. Never pass it through argv, env or HTTP.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            code = getpass.getpass("Код установки UMIK (ввод скрыт, вставьте код и нажмите Enter): ").strip()
+        except (EOFError, OSError, getpass.GetPassWarning):
+            stop("Нужен интерактивный терминал Raspberry Pi для скрытого ввода кода.")
+    if not code:
+        stop("Ввод отменён. Сохранённые данные не изменены.")
+    if not re.fullmatch(r"UMIK1-[A-Za-z0-9_-]{43}", code):
+        stop("Проверьте формат кода установки и скопируйте его целиком.")
+    raw = base64.urlsafe_b64decode(code[6:] + "=")
+    if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != code[6:]:
+        stop("Код установки повреждён. Скопируйте его целиком.")
+    return Ed25519PrivateKey.from_private_bytes(raw).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption())
+
+
+def code_access():
+    installed = exists(KEY)
+    if installed:
+        print("Проверяю сохранённый доступ к проекту…")
         head = accessible()
         if head:
             return head
-        time.sleep(8)
-    stop("Нет доступа к GitHub. Проверьте ключ и сеть, затем повторите sudo bash install.sh.")
+        print("Не удалось подтвердить сохранённый доступ. Для отмены нажмите Enter.")
+    public = KEY.with_suffix(".pub")
+    if os.path.lexists(public):
+        info = public.lstat()
+        if not installed or not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+            stop("Проверьте права и состав файлов в /etc/umik/git.")
+    material = read_install_key()
+    with tempfile.TemporaryDirectory(dir=ACCESS, prefix="check-") as temp:
+        candidate = Path(temp) / "id_ed25519"
+        create_file(candidate, material)
+        print("Проверяю доступ к проекту…")
+        head = accessible(candidate)
+        if not head:
+            stop("Доступ не подтверждён. Проверьте код и интернет. Сохранённые данные не изменены.")
+        if installed:
+            backup = ACCESS / ("previous-" + secrets.token_hex(8))
+            os.link(KEY, backup)
+            if os.path.lexists(public):
+                os.replace(public, backup.with_suffix(".pub"))
+            os.replace(candidate, KEY)
+        else:
+            os.link(candidate, KEY)
+    print("Доступ подтверждён. Повторный ввод для обновлений не требуется.")
+    return head
 
 
 def automatic_access():
@@ -496,7 +543,7 @@ def automatic_access():
         head = accessible()
         if head:
             return head
-    stop("Не удалось скачать проект. Проверьте сеть и привязку ключа в GitHub. Профиль сохранён.")
+    stop("Не удалось скачать проект. Проверьте сеть и доступ в карточке прибора. Профиль сохранён.")
 
 
 def download(work, remote, expected):
@@ -535,29 +582,26 @@ def main():
         check_path(path, True)
     if not exists(PINS):
         create_file(PINS, ("github.com,[ssh.github.com]:443 " + GITHUB_HOST_KEY + "\n").encode())
-    new_key = not exists(KEY)
-    if new_key:
+    pending = exists(PENDING)
+    if pending and PENDING.read_bytes() != serial.encode():
+        stop("Незавершённая регистрация принадлежит другой плате.")
+    if ACTIVATION is None and exists(REQUEST_ID):
+        stop("Начата персональная установка. Запустите тот же файл из карточки прибора.")
+    if ACTIVATION is not None and not exists(KEY):
         if os.path.lexists(str(KEY)+".pub"):
             stop("Обнаружена неполная пара ключей Git. Проверьте /etc/umik/git.")
         if not exists(PENDING):
             create_file(PENDING, serial.encode())
+            pending = True
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "UMIK", "-f", str(KEY)],
                        check=True, stdin=subprocess.DEVNULL)
-    pending = exists(PENDING)
-    if pending and PENDING.read_bytes() != serial.encode():
-        stop("Незавершённая регистрация принадлежит другой плате.")
-    if pending or ACTIVATION is not None or exists(PROFILE):
-        ensure_profile(serial)
     if ACTIVATION is not None:
+        ensure_profile(serial)
         head = automatic_access()
-    elif pending:
-        head = None if new_key else accessible()
-        if not head:
-            head = wait_for_github(serial, public_key())
     else:
-        head = accessible()
-        if not head:
-            stop("Не удалось использовать уже установленный ключ. Проверьте сеть и доступ к проекту.")
+        head = code_access()
+        if pending or exists(PROFILE) or not os.path.lexists(CONFIG / "device.json"):
+            ensure_profile(serial)
     if pending:
         PENDING.unlink()
     remote, commit = head
